@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudComputing Electiva S.A.</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <p class="tag">Examen Final · Cloud Computing</p>
+    <h1>CloudComputing Electiva S.A.</h1>
+    <p class="lead">Infraestructura como Código en AWS con CloudFormation y GitHub Actions</p>
+  </header>
+
+  <main>
+    <section class="cards">
+      <article>
+        <h2>Aprovisionamiento automático</h2>
+        <p>Toda la infraestructura se crea con plantillas de CloudFormation organizadas en múltiples stacks.</p>
+      </article>
+      <article>
+        <h2>Despliegue continuo</h2>
+        <p>GitHub Actions despliega los stacks desde la rama <code>main</code> mediante el workflow <code>deploy.yml</code>.</p>
+      </article>
+      <article>
+        <h2>Aplicación desde S3</h2>
+        <p>Esta página se descargó como <code>.zip</code> desde Amazon S3 y se publicó con Apache mediante UserData.</p>
+      </article>
+    </section>
+
+    <p class="status"><a href="status.html">Ver estado de la instancia &rarr;</a></p>
+  </main>
+
+  <footer>
+    <p>Ingeniería de Sistemas · Universidad Francisco de Paula Santander Ocaña</p>
+  </footer>
+</body>
+</html>
