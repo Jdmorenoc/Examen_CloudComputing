@@ -1,0 +1,96 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Stack 3 - Security Groups. Define el SG de la EC2 estatica, el SG del Application
+  Load Balancer y el SG de las instancias del Auto Scaling Group (solo trafico desde el ALB).
+
+Parameters:
+  Prefijo:
+    Type: String
+    Description: Nombre y apellido del estudiante (ej. Juan-Moreno).
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC donde se crean los Security Groups (VPC por defecto).
+
+Resources:
+  # SG de la EC2 estatica: HTTP publico
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "SG-EC2-${Prefijo}"
+      GroupDescription: HTTP publico para la EC2 estatica
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP desde Internet
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - Description: Salida a Internet (dnf, S3)
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "SG-EC2-${Prefijo}"
+
+  # SG del Application Load Balancer: HTTP publico
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "SG-ALB-${Prefijo}"
+      GroupDescription: HTTP publico para el Application Load Balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP desde Internet
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - Description: Salida hacia las instancias
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "SG-ALB-${Prefijo}"
+
+  # SG de las instancias del ASG: HTTP solo desde el ALB (minimo privilegio de red)
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "SG-App-${Prefijo}"
+      GroupDescription: HTTP solo desde el ALB para las instancias del ASG
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP solo desde el ALB
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      SecurityGroupEgress:
+        - Description: Salida a Internet (dnf, S3)
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "SG-App-${Prefijo}"
+
+Outputs:
+  EC2SecurityGroupId:
+    Description: SG de la EC2 estatica
+    Value: !Ref EC2SecurityGroup
+    Export:
+      Name: !Sub "${Prefijo}-EC2-SG"
+  ALBSecurityGroupId:
+    Description: SG del Application Load Balancer
+    Value: !Ref ALBSecurityGroup
+    Export:
+      Name: !Sub "${Prefijo}-ALB-SG"
+  AppSecurityGroupId:
+    Description: SG de las instancias del Auto Scaling Group
+    Value: !Ref AppSecurityGroup
+    Export:
+      Name: !Sub "${Prefijo}-App-SG"
+  VpcId:
+    Description: VPC utilizada
+    Value: !Ref VpcId

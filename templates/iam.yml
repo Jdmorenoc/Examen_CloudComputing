@@ -1,0 +1,86 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Stack 2 - IAM Security. Politica de minimo privilegio, rol e Instance Profile
+  para que las EC2 descarguen la aplicacion y suban sus logs a S3.
+
+Parameters:
+  Prefijo:
+    Type: String
+    Description: Nombre y apellido del estudiante (ej. Juan-Moreno).
+
+Resources:
+  # Politica personalizada: solo GetObject en app/ y PutObject en logs/
+  S3AccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "Policy-S3-${Prefijo}"
+      Description: Minimo privilegio - descargar la app y almacenar logs en S3
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DescargarAplicacion
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub
+              - "${BucketArn}/app/*"
+              - BucketArn: !ImportValue
+                  Fn::Sub: "${Prefijo}-BucketArn"
+          - Sid: AlmacenarLogs
+            Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub
+              - "${BucketArn}/logs/*"
+              - BucketArn: !ImportValue
+                  Fn::Sub: "${Prefijo}-BucketArn"
+
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "Role-EC2-${Prefijo}"
+      Description: Rol asumido por las instancias EC2 del examen
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref S3AccessPolicy
+      Tags:
+        - Key: Name
+          Value: !Sub "Role-EC2-${Prefijo}"
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "InstanceProfile-${Prefijo}"
+      Roles:
+        - !Ref EC2Role
+
+Outputs:
+  PolicyArn:
+    Description: ARN de la politica IAM personalizada
+    Value: !Ref S3AccessPolicy
+    Export:
+      Name: !Sub "${Prefijo}-PolicyArn"
+  RoleName:
+    Description: Nombre del rol IAM de las EC2
+    Value: !Ref EC2Role
+    Export:
+      Name: !Sub "${Prefijo}-RoleName"
+  RoleArn:
+    Description: ARN del rol IAM de las EC2
+    Value: !GetAtt EC2Role.Arn
+    Export:
+      Name: !Sub "${Prefijo}-RoleArn"
+  InstanceProfileName:
+    Description: Nombre del Instance Profile
+    Value: !Ref EC2InstanceProfile
+    Export:
+      Name: !Sub "${Prefijo}-InstanceProfile"
+  InstanceProfileArn:
+    Description: ARN del Instance Profile
+    Value: !GetAtt EC2InstanceProfile.Arn
+    Export:
+      Name: !Sub "${Prefijo}-InstanceProfileArn"
