@@ -1,0 +1,139 @@
+name: Deploy
+
+# Solo se despliega desde main (push o ejecucion manual sobre main)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-infra
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  # >>> Cambiar por su nombre y apellido (sin tildes ni espacios) <<<
+  PREFIJO: Juan-Moreno
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    # Doble control: el job no corre fuera de main y usa el environment protegido
+    if: github.ref == 'refs/heads/main'
+    environment: production
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v5
+
+      - name: Configurar credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Preparar variables (VPC y subredes por defecto)
+        run: |
+          echo "PREFIJO_LOWER=$(echo "$PREFIJO" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+          VPC_ID=$(aws ec2 describe-vpcs --filters Name=is-default,Values=true \
+            --query 'Vpcs[0].VpcId' --output text)
+          SUBNETS=$(aws ec2 describe-subnets \
+            --filters Name=vpc-id,Values="$VPC_ID" Name=default-for-az,Values=true \
+            --query 'sort_by(Subnets,&AvailabilityZone)[].SubnetId' --output text | tr '\t' ',')
+          echo "VPC_ID=$VPC_ID" >> "$GITHUB_ENV"
+          echo "SUBNET_IDS=$SUBNETS" >> "$GITHUB_ENV"
+          echo "SUBNET_1=${SUBNETS%%,*}" >> "$GITHUB_ENV"
+          echo "VPC: $VPC_ID | Subredes: $SUBNETS"
+
+      - name: Validar plantillas de CloudFormation
+        run: |
+          for t in templates/*.yml; do
+            echo "Validando $t"
+            aws cloudformation validate-template --template-body "file://$t" > /dev/null
+          done
+
+      - name: Deploy S3 Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "S3-$PREFIJO" \
+            --template-file templates/s3.yml \
+            --parameter-overrides Prefijo="$PREFIJO" PrefijoMinusculas="$PREFIJO_LOWER" \
+            --tags Proyecto=ExamenCloud Estudiante="$PREFIJO" \
+            --no-fail-on-empty-changeset
+
+      - name: Subir aplicacion web y crear estructura en S3
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name "S3-$PREFIJO" \
+            --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" --output text)
+          (cd app && zip -r ../app.zip .)
+          aws s3 cp app.zip "s3://$BUCKET/app/app.zip"
+          aws s3api put-object --bucket "$BUCKET" --key logs/deploy/ > /dev/null
+          aws s3api put-object --bucket "$BUCKET" --key logs/debug/ > /dev/null
+          aws s3 ls "s3://$BUCKET/" --recursive
+
+      - name: Deploy IAM Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "IAM-$PREFIJO" \
+            --template-file templates/iam.yml \
+            --parameter-overrides Prefijo="$PREFIJO" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --tags Proyecto=ExamenCloud Estudiante="$PREFIJO" \
+            --no-fail-on-empty-changeset
+
+      - name: Deploy Security Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "SecurityGroups-$PREFIJO" \
+            --template-file templates/security.yml \
+            --parameter-overrides Prefijo="$PREFIJO" VpcId="$VPC_ID" \
+            --tags Proyecto=ExamenCloud Estudiante="$PREFIJO" \
+            --no-fail-on-empty-changeset
+
+      - name: Deploy EC2 Stack
+        # Se omite mientras la plantilla no exista (parte del Integrante 2)
+        if: hashFiles('templates/ec2.yml') != ''
+        run: |
+          aws cloudformation deploy \
+            --stack-name "EC2-$PREFIJO" \
+            --template-file templates/ec2.yml \
+            --parameter-overrides Prefijo="$PREFIJO" SubnetId="$SUBNET_1" \
+            --tags Proyecto=ExamenCloud Estudiante="$PREFIJO" \
+            --no-fail-on-empty-changeset
+
+      - name: Deploy ALB-ASG Stack
+        # Se omite mientras la plantilla no exista (parte del Integrante 2)
+        if: hashFiles('templates/alb-asg.yml') != ''
+        run: |
+          aws cloudformation deploy \
+            --stack-name "ALB-ASG-$PREFIJO" \
+            --template-file templates/alb-asg.yml \
+            --parameter-overrides Prefijo="$PREFIJO" VpcId="$VPC_ID" SubnetIds="$SUBNET_IDS" \
+            --tags Proyecto=ExamenCloud Estudiante="$PREFIJO" \
+            --no-fail-on-empty-changeset
+
+      - name: Deploy Automation Stack
+        # Se omite mientras la plantilla no exista (parte del Integrante 2)
+        if: hashFiles('templates/automation.yml') != ''
+        run: |
+          aws cloudformation deploy \
+            --stack-name "Automation-$PREFIJO" \
+            --template-file templates/automation.yml \
+            --parameter-overrides Prefijo="$PREFIJO" \
+            --tags Proyecto=ExamenCloud Estudiante="$PREFIJO" \
+            --no-fail-on-empty-changeset
+
+      - name: Mostrar Outputs de los stacks
+        if: always()
+        run: |
+          for s in S3 IAM SecurityGroups EC2 ALB-ASG Automation; do
+            echo "::group::$s-$PREFIJO"
+            aws cloudformation describe-stacks --stack-name "$s-$PREFIJO" \
+              --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output table || true
+            echo "::endgroup::"
+          done
