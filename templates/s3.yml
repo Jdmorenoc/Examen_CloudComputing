@@ -1,0 +1,84 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Stack 1 - S3 Storage. Bucket privado para la aplicacion web (app/)
+  y los logs del despliegue (logs/deploy/ y logs/debug/).
+
+Parameters:
+  Prefijo:
+    Type: String
+    Description: Nombre y apellido del estudiante (ej. Juan-Moreno). Se usa en tags y exports.
+  PrefijoMinusculas:
+    Type: String
+    AllowedPattern: "^[a-z0-9-]+$"
+    Description: El mismo prefijo en minusculas (los nombres de bucket no admiten mayusculas).
+
+Resources:
+  AppBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      # El AccountId garantiza un nombre unico a nivel global
+      BucketName: !Sub "s3-${PrefijoMinusculas}-${AWS::AccountId}"
+      # Bloqueo total del acceso publico a los objetos
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpirarLogsAntiguos
+            Status: Enabled
+            Prefix: logs/
+            ExpirationInDays: 30
+      Tags:
+        - Key: Name
+          Value: !Sub "S3-${Prefijo}"
+
+  # Solo se permiten peticiones cifradas (HTTPS) al bucket
+  AppBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AppBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenegarTransporteInseguro
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt AppBucket.Arn
+              - !Sub "${AppBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+Outputs:
+  BucketName:
+    Description: Nombre del bucket S3
+    Value: !Ref AppBucket
+    Export:
+      Name: !Sub "${Prefijo}-BucketName"
+  BucketArn:
+    Description: ARN del bucket S3
+    Value: !GetAtt AppBucket.Arn
+    Export:
+      Name: !Sub "${Prefijo}-BucketArn"
+  AppPrefix:
+    Description: Carpeta de la aplicacion web
+    Value: !Sub "s3://${AppBucket}/app/"
+  LogsDeployPrefix:
+    Description: Carpeta de logs de despliegue
+    Value: !Sub "s3://${AppBucket}/logs/deploy/"
+  LogsDebugPrefix:
+    Description: Carpeta de logs de depuracion
+    Value: !Sub "s3://${AppBucket}/logs/debug/"
