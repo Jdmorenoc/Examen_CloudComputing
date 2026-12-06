@@ -1,0 +1,163 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Stack 5 - Target Group, ALB, Launch Template, Auto Scaling Group y Warm Pool
+
+Parameters:
+  Prefijo:
+    Type: String
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  AppZipKey:
+    Type: String
+    Default: app/app.zip
+
+Resources:
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${Prefijo}-TG'
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${Prefijo}-ALB'
+      Scheme: internet-facing
+      Type: application
+      Subnets: !Ref SubnetIds
+      SecurityGroups:
+        - !ImportValue
+          Fn::Sub: '${Prefijo}-ALB-SG'
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${Prefijo}-LT'
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name: !ImportValue
+            Fn::Sub: '${Prefijo}-InstanceProfile'
+        SecurityGroupIds:
+          - !ImportValue
+            Fn::Sub: '${Prefijo}-App-SG'
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              BUCKET="${BucketName}"
+              APP_KEY="${AppZipKey}"
+              LT_VERSION=1
+              export AWS_DEFAULT_REGION="${AWS::Region}"
+              LOG=/var/log/app-deploy.log
+              exec > >(tee -a "$LOG") 2>&1
+
+              TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+              md() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+              INSTANCE_ID=$(md instance-id)
+              AZ=$(md placement/availability-zone)
+
+              dnf install -y httpd unzip
+              systemctl enable --now httpd
+              aws s3 cp "s3://$BUCKET/$APP_KEY" /tmp/app.zip
+              rm -rf /var/www/html/*
+              unzip -o /tmp/app.zip -d /var/www/html/
+              chown -R apache:apache /var/www/html
+
+              # Pagina de estado: permite ver que instancia atiende cada peticion del ALB
+              cat > /var/www/html/status.html <<EOF
+              <!DOCTYPE html>
+              <html lang="es"><head><meta charset="utf-8"><title>Estado ASG - ${Prefijo}</title></head>
+              <body style="font-family:Arial,sans-serif;max-width:640px;margin:40px auto">
+              <h1>Instancia del Auto Scaling Group</h1>
+              <p>Instance ID: <b>$INSTANCE_ID</b></p>
+              <p>Zona de disponibilidad: <b>$AZ</b></p>
+              <p>Version del Launch Template: <b>$LT_VERSION</b></p>
+              </body></html>
+              EOF
+
+              aws s3 cp "$LOG" "s3://$BUCKET/logs/deploy/asg-$INSTANCE_ID.log"
+            - BucketName: !ImportValue
+                Fn::Sub: '${Prefijo}-BucketName'
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${Prefijo}-ASG-Instance'
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub '${Prefijo}-ASG'
+      MinSize: '2'
+      MaxSize: '4'
+      DesiredCapacity: '2'
+      VPCZoneIdentifier: !Ref SubnetIds
+      TargetGroupARNs:
+        - !Ref TargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 120
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT2M
+
+  WarmPool:
+    Type: AWS::AutoScaling::WarmPool
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PoolState: Stopped
+      MinSize: 1
+
+  CpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 50
+
+Outputs:
+  ASGName:
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub '${Prefijo}-ASGName'
+  LaunchTemplateId:
+    Value: !Ref LaunchTemplate
+    Export:
+      Name: !Sub '${Prefijo}-LaunchTemplateId'
+  ALBDNS:
+    Value: !GetAtt LoadBalancer.DNSName
+    Export:
+      Name: !Sub '${Prefijo}-ALB-DNS'
