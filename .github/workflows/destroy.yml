@@ -1,0 +1,48 @@
+name: Destroy
+
+on:
+  workflow_dispatch:
+
+env:
+  # IMPORTANTE: copiar exactamente los mismos valores que en deploy.yml
+  AWS_REGION: us-east-1
+  PREFIJO: Juan-Moreno
+
+jobs:
+  destroy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Configurar credenciales AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Eliminar stacks en orden inverso
+        run: |
+          delete_stack() {
+            local name="$1"
+            if aws cloudformation describe-stacks --stack-name "$name" >/dev/null 2>&1; then
+              echo "Eliminando $name"
+              aws cloudformation delete-stack --stack-name "$name"
+              aws cloudformation wait stack-delete-complete --stack-name "$name"
+            else
+              echo "$name no existe, se omite"
+            fi
+          }
+
+          delete_stack "Automation-${PREFIJO}"
+          delete_stack "ALB-ASG-${PREFIJO}"
+          delete_stack "EC2-${PREFIJO}"
+          delete_stack "SecurityGroups-${PREFIJO}"
+          delete_stack "IAM-${PREFIJO}"
+
+          BUCKET=$(aws cloudformation list-exports \
+            --query "Exports[?Name=='${PREFIJO}-BucketName'].Value" --output text)
+          if [ -n "$BUCKET" ] && [ "$BUCKET" != "None" ]; then
+            echo "Vaciando bucket $BUCKET"
+            aws s3 rm "s3://$BUCKET" --recursive
+          fi
+          delete_stack "S3-${PREFIJO}"
