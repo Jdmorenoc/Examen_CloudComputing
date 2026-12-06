@@ -1,0 +1,198 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Stack 6 - Automation. Dos acciones programadas de incremento, dos de reduccion,
+  creacion de la version 2 del Launch Template y actualizacion del ASG para usarla.
+
+Parameters:
+  Prefijo:
+    Type: String
+    Description: Nombre y apellido del estudiante (ej. Juan-Moreno).
+  ScaleUp1Cron:
+    Type: String
+    Default: "0 6 * * *"
+    Description: Incremento 1 (cron, hora de Bogota)
+  ScaleUp2Cron:
+    Type: String
+    Default: "0 12 * * *"
+    Description: Incremento 2 (cron, hora de Bogota)
+  ScaleDown1Cron:
+    Type: String
+    Default: "0 18 * * *"
+    Description: Reduccion 1 (cron, hora de Bogota)
+  ScaleDown2Cron:
+    Type: String
+    Default: "0 22 * * *"
+    Description: Reduccion 2 (cron, hora de Bogota)
+
+Resources:
+  # ---------------- Acciones programadas del ASG ----------------
+  ScaleUp1:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !ImportValue
+        Fn::Sub: "${Prefijo}-ASGName"
+      MinSize: 2
+      MaxSize: 4
+      DesiredCapacity: 3
+      Recurrence: !Ref ScaleUp1Cron
+      TimeZone: America/Bogota
+
+  ScaleUp2:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !ImportValue
+        Fn::Sub: "${Prefijo}-ASGName"
+      MinSize: 3
+      MaxSize: 6
+      DesiredCapacity: 4
+      Recurrence: !Ref ScaleUp2Cron
+      TimeZone: America/Bogota
+
+  ScaleDown1:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !ImportValue
+        Fn::Sub: "${Prefijo}-ASGName"
+      MinSize: 2
+      MaxSize: 4
+      DesiredCapacity: 2
+      Recurrence: !Ref ScaleDown1Cron
+      TimeZone: America/Bogota
+
+  ScaleDown2:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !ImportValue
+        Fn::Sub: "${Prefijo}-ASGName"
+      MinSize: 1
+      MaxSize: 2
+      DesiredCapacity: 1
+      Recurrence: !Ref ScaleDown2Cron
+      TimeZone: America/Bogota
+
+  # ---------------- Launch Template version 2 ----------------
+  # CloudFormation no puede crear "otra version" de un Launch Template que
+  # pertenece a otro stack, asi que lo hace una funcion Lambda (recurso personalizado).
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LaunchTemplateV2Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeLaunchTemplates
+                  - ec2:DescribeLaunchTemplateVersions
+                  - ec2:CreateLaunchTemplateVersion
+                  - ec2:RunInstances
+                  - ec2:CreateTags
+                  - ec2:DescribeInstances
+                  - autoscaling:Describe*
+                  - autoscaling:UpdateAutoScalingGroup
+                  - autoscaling:StartInstanceRefresh
+                Resource: "*"
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !ImportValue
+                  Fn::Sub: "${Prefijo}-RoleArn"
+
+  LaunchTemplateV2Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 120
+      Role: !GetAtt LambdaRole.Arn
+      Code:
+        ZipFile: |
+          import base64
+          import boto3
+          import cfnresponse
+
+          ec2 = boto3.client("ec2")
+          asg = boto3.client("autoscaling")
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] != "Create":
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {},
+                                       event.get("PhysicalResourceId", "lt-v2"))
+                      return
+                  props = event["ResourceProperties"]
+                  lt_id = props["LaunchTemplateId"]
+                  asg_name = props["ASGName"]
+
+                  # Version 1: se toma su UserData y se marca como version 2
+                  v1 = ec2.describe_launch_template_versions(
+                      LaunchTemplateId=lt_id, Versions=["1"]
+                  )["LaunchTemplateVersions"][0]
+                  user_data = base64.b64decode(v1["LaunchTemplateData"]["UserData"]).decode()
+                  user_data = user_data.replace("LT_VERSION=1", "LT_VERSION=2")
+
+                  new = ec2.create_launch_template_version(
+                      LaunchTemplateId=lt_id,
+                      SourceVersion="1",
+                      VersionDescription="Version 2 - creada por Automation",
+                      LaunchTemplateData={
+                          "UserData": base64.b64encode(user_data.encode()).decode()
+                      },
+                  )
+                  version = str(new["LaunchTemplateVersion"]["VersionNumber"])
+
+                  # El ASG pasa a usar la version nueva
+                  asg.update_auto_scaling_group(
+                      AutoScalingGroupName=asg_name,
+                      LaunchTemplate={"LaunchTemplateId": lt_id, "Version": version},
+                  )
+
+                  # Reemplazo gradual de las instancias existentes por la nueva version
+                  try:
+                      asg.start_instance_refresh(
+                          AutoScalingGroupName=asg_name,
+                          Preferences={"MinHealthyPercentage": 50, "InstanceWarmup": 120},
+                      )
+                  except Exception as e:
+                      print("Instance refresh no iniciado: " + str(e))
+
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS,
+                                   {"VersionNumber": version}, "lt-v" + version)
+              except Exception as e:
+                  print("ERROR: " + str(e))
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {"Error": str(e)})
+
+  LaunchTemplateV2:
+    Type: Custom::LaunchTemplateVersion
+    Properties:
+      ServiceToken: !GetAtt LaunchTemplateV2Function.Arn
+      LaunchTemplateId: !ImportValue
+        Fn::Sub: "${Prefijo}-LaunchTemplateId"
+      ASGName: !ImportValue
+        Fn::Sub: "${Prefijo}-ASGName"
+
+Outputs:
+  ScaleUp1Name:
+    Description: Accion programada de incremento 1
+    Value: !Ref ScaleUp1
+  ScaleUp2Name:
+    Description: Accion programada de incremento 2
+    Value: !Ref ScaleUp2
+  ScaleDown1Name:
+    Description: Accion programada de reduccion 1
+    Value: !Ref ScaleDown1
+  ScaleDown2Name:
+    Description: Accion programada de reduccion 2
+    Value: !Ref ScaleDown2
+  LaunchTemplateVersion:
+    Description: Version nueva del Launch Template usada por el ASG
+    Value: !GetAtt LaunchTemplateV2.VersionNumber
