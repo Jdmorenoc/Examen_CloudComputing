@@ -125,6 +125,7 @@ jobs:
             --stack-name "Automation-$PREFIJO" \
             --template-file templates/automation.yml \
             --parameter-overrides Prefijo="$PREFIJO" \
+            --capabilities CAPABILITY_IAM \
             --tags Proyecto=ExamenCloud Estudiante="$PREFIJO" \
             --no-fail-on-empty-changeset
 
